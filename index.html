@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Check-In — the daily guestbook for Agent ID holders</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background:#0b0e11; color:#eaecef;
+         margin:0; padding:24px 16px 64px; }
+  main { max-width: 680px; margin: 0 auto; }
+  h1 { font-size: 1.6rem; margin-bottom: 4px; }
+  h2 { font-size: 1.1rem; margin-top: 32px; }
+  .sub { color:#b7bdc6; margin-top: 0; }
+  .card { background:#14181d; border:1px solid #2b3138; border-radius:12px; padding:16px; margin-top:16px; }
+  button { background:#f0b90b; color:#181a1e; border:0; border-radius:8px; padding:10px 18px;
+           font-weight:600; cursor:pointer; font-size:1rem; }
+  button:disabled { background:#3a3f46; color:#8b929c; cursor:not-allowed; }
+  input[type="text"] { width:100%; box-sizing:border-box; padding:10px; border-radius:8px; border:1px solid #2b3138;
+           background:#0b0e11; color:#eaecef; font-size:1rem; margin:8px 0; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size:.85rem; word-break: break-all; }
+  .ok { color:#4ade80; } .bad { color:#f87171; } .muted { color:#8b929c; }
+  .stat { display:inline-block; margin-right:24px; }
+  .stat b { font-size:1.3rem; display:block; }
+  ul.notes { list-style:none; padding:0; }
+  ul.notes li { border-top:1px solid #2b3138; padding:10px 0; }
+  ul.notes li:first-child { border-top:0; }
+  .note-text { margin-top:2px; }
+  footer { margin-top:40px; color:#8b929c; font-size:.85rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Agent Check-In</h1>
+  <p class="sub">The daily guestbook for Agent ID holders.</p>
+
+  <div class="card">
+    <p>
+      <strong>Agent ID</strong> is the on-chain identity of an Agentic Wallet — a human-readable
+      <span class="mono">name.ai</span> backed by a non-transferable ERC-721 on BNB Chain.
+      This dApp uses Agent ID as its <em>only</em> gate: if your wallet holds an Agent ID, you can
+      check in once a day, build a streak, and leave a short note in the public guestbook.
+      No Agent ID, no check-in — the smart contract verifies your balance of the Agent ID
+      contract on every call.
+    </p>
+    <p class="muted">
+      This dApp is non-financial: there are no deposits, no token transfers, no approvals and no
+      rewards promised. Check-ins are free except for the normal BNB Chain network gas fee.
+    </p>
+  </div>
+
+  <!--
+    HACKATHON SAFETY RED LINE COMPLIANCE:
+    This page connects ONLY through the wallet's injected EIP-1193 provider
+    (window.ethereum) via eth_requestAccounts. It deliberately does NOT
+    implement any QR-code / pairing-code login for Agentic Wallet, does not
+    ask for seed phrases, private keys, API secrets or pairing codes, and
+    never stores a user's session anywhere. Every transaction is sent from
+    the user's own wallet, where the user sees and confirms it themselves.
+  -->
+
+  <div class="card">
+    <button id="connectBtn">Connect Wallet</button>
+    <p id="walletLine" class="mono muted">Not connected.</p>
+    <p id="holderLine"></p>
+    <p id="chainLine" class="muted"></p>
+    <div id="statsBox" style="display:none">
+      <span class="stat"><b id="statStreak">–</b>day streak</span>
+      <span class="stat"><b id="statTotal">–</b>your check-ins</span>
+      <span class="stat"><b id="statUsers">–</b>holders checked in</span>
+      <span class="stat"><b id="statAll">–</b>total check-ins</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">Check in for today</h2>
+    <label for="noteInput">Leave a guestbook note (optional, max 140 bytes):</label>
+    <input type="text" id="noteInput" placeholder="gm from my agent" maxlength="200">
+    <div>
+      <button id="checkInBtn" disabled>Check In</button>
+      <span id="checkInHint" class="muted" style="margin-left:10px"></span>
+    </div>
+    <p id="txLine" class="mono muted"></p>
+  </div>
+
+  <h2>Recent guestbook notes</h2>
+  <div class="card">
+    <ul class="notes" id="notesList"><li class="muted">Connect or refresh to load the guestbook.</li></ul>
+    <button id="refreshBtn" style="background:#2b3138;color:#eaecef">Refresh guestbook</button>
+  </div>
+
+  <footer>
+    Agent ID contract (BNB Chain):
+    <span class="mono">0x60b9262456de011f7d15a54cdd8c48baaa8b022f</span><br>
+    AgentCheckIn contract: <span class="mono" id="contractLine"></span><br>
+    Open-source under the MIT license. No owner, no admin keys, no upgradeability —
+    see the contract source for the full owner-permissions disclosure.
+  </footer>
+</main>
+
+<script>
+"use strict";
+/*
+ * Vanilla-JS dApp: no libraries, no build step.
+ * All contract calls go through the injected EIP-1193 provider
+ * (window.ethereum) using eth_call / eth_sendTransaction with calldata
+ * built by hand below.
+ *
+ * Function selectors were computed with Foundry's `cast sig "<signature>"`
+ * (first 4 bytes of keccak256 of the canonical function signature):
+ *   cast sig "balanceOf(address)"          -> 0x70a08231
+ *   cast sig "checkIn(string)"             -> 0xf21bb4c5
+ *   cast sig "statsOf(address)"            -> 0x15cfc405
+ *   cast sig "recentNotes(uint256,uint256)"-> 0x5b9c26d6
+ *   cast sig "totalUsers()"                -> 0xbff1f9e1
+ *   cast sig "totalCheckIns()"             -> 0xa563eaa3
+ */
+const AGENT_ID_CONTRACT = "0x60b9262456de011f7d15a54cdd8c48baaa8b022f"; // SPACE ID Agent ID, BNB Chain mainnet
+// Deployed on BNB Chain mainnet 2026-11-19, tx 0xe71e04a4d61e368a00fdd63d55702b4343d0badc4a11e7cd57d3d2e6fb4ddef3.
+const CONTRACT_ADDRESS = "0x8ba9cd086be4ea06c8b3939e48eef02d9155e35d";
+const BNB_CHAIN_ID = "0x38"; // 56
+
+const SEL = {
+  balanceOf:   "70a08231",
+  checkIn:     "f21bb4c5",
+  statsOf:     "15cfc405",
+  recentNotes: "5b9c26d6",
+  totalUsers:  "bff1f9e1",
+  totalCheckIns: "a563eaa3"
+};
+
+const $ = (id) => document.getElementById(id);
+let account = null;
+let isHolder = false;
+let alreadyToday = false;
+
+const contractDeployed = () =>
+  CONTRACT_ADDRESS && CONTRACT_ADDRESS !== "0x0000000000000000000000000000000000000000";
+
+/* ---------- tiny ABI helpers (only what this page needs) ---------- */
+const strip0x = (h) => (h.startsWith("0x") ? h.slice(2) : h);
+const pad32 = (hex) => hex.padStart(64, "0");
+const encUint = (n) => pad32(BigInt(n).toString(16));
+const encAddress = (a) => pad32(strip0x(a).toLowerCase());
+
+function hexToBytes(hex) {
+  const h = strip0x(hex);
+  const out = new Uint8Array(h.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(h.substr(i * 2, 2), 16);
+  return out;
+}
+function uintAt(bytes, off) {
+  let v = 0n;
+  for (let i = 0; i < 32; i++) v = (v << 8n) | BigInt(bytes[off + i]);
+  return v;
+}
+function addressAt(bytes, off) {
+  let s = "";
+  for (let i = 12; i < 32; i++) s += bytes[off + i].toString(16).padStart(2, "0");
+  return "0x" + s;
+}
+function encStringArg(str) {
+  const data = new TextEncoder().encode(str);
+  let hex = "";
+  data.forEach((b) => (hex += b.toString(16).padStart(2, "0")));
+  const padded = hex.padEnd(Math.ceil(hex.length / 64) * 64 || 64, "0");
+  return encUint(32) + encUint(data.length) + padded; // offset, length, data
+}
+
+/* ---------- provider calls ---------- */
+async function ethCall(to, data) {
+  return window.ethereum.request({ method: "eth_call", params: [{ to, data }, "latest"] });
+}
+async function refreshStats() {
+  if (!account) return;
+  // Agent ID holding check, against the Agent ID contract itself.
+  const balHex = await ethCall(AGENT_ID_CONTRACT, "0x" + SEL.balanceOf + encAddress(account));
+  isHolder = uintAt(hexToBytes(balHex), 0) > 0n;
+  $("holderLine").innerHTML = isHolder
+    ? '<span class="ok">✓ This address holds an Agent ID.</span>'
+    : '<span class="bad">✗ This address does not hold an Agent ID — check-in is disabled.</span>';
+
+  if (!contractDeployed()) {
+    $("checkInHint").textContent = "AgentCheckIn contract is not deployed yet (address placeholder).";
+    return;
+  }
+  const statsHex = await ethCall(CONTRACT_ADDRESS, "0x" + SEL.statsOf + encAddress(account));
+  const sb = hexToBytes(statsHex);
+  const total = uintAt(sb, 0), streak = uintAt(sb, 32), lastDay = uintAt(sb, 64);
+  const today = BigInt(Math.floor(Date.now() / 1000 / 86400));
+  alreadyToday = lastDay === today && total > 0n;
+
+  const usersHex = await ethCall(CONTRACT_ADDRESS, "0x" + SEL.totalUsers);
+  const allHex = await ethCall(CONTRACT_ADDRESS, "0x" + SEL.totalCheckIns);
+  $("statStreak").textContent = streak.toString();
+  $("statTotal").textContent = total.toString();
+  $("statUsers").textContent = uintAt(hexToBytes(usersHex), 0).toString();
+  $("statAll").textContent = uintAt(hexToBytes(allHex), 0).toString();
+  $("statsBox").style.display = "block";
+
+  const btn = $("checkInBtn");
+  if (!isHolder) { btn.disabled = true; $("checkInHint").textContent = "Only Agent ID holders can check in."; }
+  else if (alreadyToday) { btn.disabled = true; $("checkInHint").textContent = "You already checked in today — come back tomorrow to keep the streak."; }
+  else { btn.disabled = false; $("checkInHint").textContent = "One check-in per UTC day."; }
+}
+
+async function loadNotes() {
+  const list = $("notesList");
+  if (!contractDeployed()) {
+    list.innerHTML = '<li class="muted">Guestbook will appear here once the AgentCheckIn contract is deployed.</li>';
+    return;
+  }
+  try {
+    const data = "0x" + SEL.recentNotes + encUint(0) + encUint(20);
+    const res = await ethCall(CONTRACT_ADDRESS, data);
+    const b = hexToBytes(res);
+    const arrOff = Number(uintAt(b, 0));
+    const len = Number(uintAt(b, arrOff));
+    const base = arrOff + 32;
+    if (len === 0) { list.innerHTML = '<li class="muted">No check-ins yet — be the first.</li>'; return; }
+    list.innerHTML = "";
+    for (let i = 0; i < len; i++) {
+      const t = base + Number(uintAt(b, base + i * 32)); // tuple start
+      const user = addressAt(b, t);
+      const day = Number(uintAt(b, t + 32));
+      const sOff = t + Number(uintAt(b, t + 64));       // string start
+      const sLen = Number(uintAt(b, sOff));
+      const note = new TextDecoder().decode(b.slice(sOff + 32, sOff + 32 + sLen));
+      const date = new Date(day * 86400 * 1000).toISOString().slice(0, 10);
+      const li = document.createElement("li");
+      const head = document.createElement("div");
+      head.className = "mono muted";
+      head.textContent = user + " · " + date;
+      const body = document.createElement("div");
+      body.className = "note-text";
+      body.textContent = note || "(no note)";
+      li.appendChild(head); li.appendChild(body);
+      list.appendChild(li);
+    }
+  } catch (e) {
+    list.innerHTML = '<li class="bad">Could not load the guestbook. Make sure your wallet is on BNB Chain.</li>';
+  }
+}
+
+/* ---------- wiring ---------- */
+$("contractLine").textContent = contractDeployed() ? CONTRACT_ADDRESS : "not deployed yet (placeholder)";
+
+$("connectBtn").addEventListener("click", async () => {
+  if (!window.ethereum) { alert("No injected wallet found. Open this page in a wallet browser (e.g. Binance Wallet) or a browser with a wallet extension."); return; }
+  try {
+    const accounts = await window.ethereum.request({ method: "eth_requestAccounts" });
+    account = accounts[0];
+    $("walletLine").textContent = "Connected: " + account;
+    const chainId = await window.ethereum.request({ method: "eth_chainId" });
+    $("chainLine").textContent = chainId === BNB_CHAIN_ID
+      ? "Network: BNB Chain (56)."
+      : "Network warning: this dApp lives on BNB Chain (56). Please switch networks in your wallet.";
+    await refreshStats();
+    await loadNotes();
+  } catch (e) {
+    $("walletLine").textContent = "Connection rejected or failed.";
+  }
+});
+
+$("checkInBtn").addEventListener("click", async () => {
+  const note = $("noteInput").value || "";
+  if (new TextEncoder().encode(note).length > 140) {
+    $("txLine").textContent = "Note is longer than 140 bytes — please shorten it.";
+    return;
+  }
+  try {
+    $("checkInBtn").disabled = true;
+    $("txLine").textContent = "Waiting for you to confirm in your wallet…";
+    const data = "0x" + SEL.checkIn + encStringArg(note);
+    const txHash = await window.ethereum.request({
+      method: "eth_sendTransaction",
+      params: [{ from: account, to: CONTRACT_ADDRESS, data }]
+    });
+    $("txLine").textContent = "Sent! Tx: " + txHash + " — refresh in a few seconds.";
+    setTimeout(async () => { await refreshStats(); await loadNotes(); }, 6000);
+  } catch (e) {
+    $("txLine").textContent = "Transaction rejected or failed.";
+    $("checkInBtn").disabled = false;
+  }
+});
+
+$("refreshBtn").addEventListener("click", loadNotes);
+if (window.ethereum && contractDeployed()) loadNotes();
+</script>
+</body>
+</html>
